@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use html5gum::{DefaultEmitter, Token, Tokenizer};
+use percent_encoding::percent_decode_str;
 use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark_escape::escape_html;
 
 const LOCAL_FILE_ROUTE_PREFIX: &str = "/__md_tool/file/";
 
@@ -17,10 +20,66 @@ pub fn render(markdown: &str, base_dir: Option<&Path>) -> String {
     let parser = Parser::new_ext(markdown, options).map(|event| rewrite_event(event, base_dir));
     let mut events: Vec<Event<'_>> = parser.collect();
     add_heading_ids(&mut events);
+    let has_raw_html = events
+        .iter()
+        .any(|event| matches!(event, Event::Html(_) | Event::InlineHtml(_)));
 
     let mut html_output = String::with_capacity(markdown.len().saturating_add(markdown.len() / 2));
     html::push_html(&mut html_output, events.into_iter());
-    html_output
+    if has_raw_html {
+        rewrite_html_image_sources(html_output, base_dir)
+    } else {
+        html_output
+    }
+}
+
+fn rewrite_html_image_sources(html: String, base_dir: Option<&Path>) -> String {
+    let mut emitter = DefaultEmitter::<usize>::new_with_span();
+    emitter.naively_switch_states(true);
+    let mut output = String::new();
+    let mut copied_until = 0;
+
+    for token in Tokenizer::new_with_emitter(html.as_str(), emitter).flatten() {
+        let Token::StartTag(tag) = token else {
+            continue;
+        };
+        if tag.name != b"img" {
+            continue;
+        }
+        let Some(src) = tag.attributes.get(b"src".as_slice()) else {
+            continue;
+        };
+        let Ok(destination) = std::str::from_utf8(&src.value) else {
+            continue;
+        };
+        let Some(url) = local_image_url(destination, base_dir) else {
+            continue;
+        };
+
+        let Some(attribute) = html.get(src.span.start..src.span.end) else {
+            continue;
+        };
+        // html5gum includes the trailing delimiter in unquoted attribute spans.
+        let end = match attribute.as_bytes().last() {
+            Some(b'\'' | b'"') => src.span.end,
+            Some(b'>' | b'\t' | b'\n' | b'\r' | b'\x0c' | b' ') => src.span.end - 1,
+            _ => continue,
+        };
+        let Some(before) = html.get(copied_until..src.span.start) else {
+            continue;
+        };
+        output.push_str(before);
+        output.push_str("src=\"");
+        escape_html(&mut output, &url).expect("writing to a String is infallible");
+        output.push('"');
+        copied_until = end;
+    }
+
+    if copied_until == 0 {
+        return html;
+    }
+    output.push_str(&html[copied_until..]);
+    output
 }
 
 /// Build an anchor slug matching the plugin's TOC generator (`lua/md-tool/toc.lua`):
@@ -104,12 +163,13 @@ fn rewrite_event<'a>(event: Event<'a>, base_dir: Option<&Path>) -> Event<'a> {
 
 fn rewrite_image_dest_url(dest_url: CowStr<'_>, base_dir: Option<&Path>) -> CowStr<'static> {
     let destination = dest_url.into_string();
-    let Some((path, suffix)) = resolve_local_image_path(&destination, base_dir) else {
-        return CowStr::from(destination);
-    };
+    CowStr::from(local_image_url(&destination, base_dir).unwrap_or(destination))
+}
 
+fn local_image_url(destination: &str, base_dir: Option<&Path>) -> Option<String> {
+    let (path, suffix) = resolve_local_image_path(destination, base_dir)?;
     let encoded = hex_encode(path.to_string_lossy().as_bytes());
-    CowStr::from(format!("{LOCAL_FILE_ROUTE_PREFIX}{encoded}{suffix}"))
+    Some(format!("{LOCAL_FILE_ROUTE_PREFIX}{encoded}{suffix}"))
 }
 
 fn resolve_local_image_path<'a>(
@@ -117,7 +177,10 @@ fn resolve_local_image_path<'a>(
     base_dir: Option<&Path>,
 ) -> Option<(PathBuf, &'a str)> {
     let trimmed = destination.trim();
-    if trimmed.is_empty() || trimmed.starts_with("//") {
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(LOCAL_FILE_ROUTE_PREFIX)
+    {
         return None;
     }
 
@@ -134,11 +197,13 @@ fn resolve_local_image_path<'a>(
         return None;
     }
 
-    if is_windows_absolute(path_part) || Path::new(path_part).is_absolute() {
-        return Some((PathBuf::from(path_part), suffix));
+    let decoded = percent_decode_str(path_part).decode_utf8().ok()?;
+    let path = Path::new(decoded.as_ref());
+    if is_windows_absolute(&decoded) || path.is_absolute() {
+        return Some((path.to_path_buf(), suffix));
     }
 
-    base_dir.map(|dir| (dir.join(path_part), suffix))
+    base_dir.map(|dir| (dir.join(path), suffix))
 }
 
 fn split_suffix(value: &str) -> (&str, &str) {
@@ -157,41 +222,18 @@ fn split_suffix(value: &str) -> (&str, &str) {
 fn file_uri_to_path(value: &str) -> Option<PathBuf> {
     let rest = value.strip_prefix("file://")?;
     let without_authority = rest.strip_prefix("localhost/").unwrap_or(rest);
-    let decoded = percent_decode(without_authority);
+    let decoded = percent_decode_str(without_authority).decode_utf8().ok()?;
 
     #[cfg(windows)]
     let normalized = decoded
         .strip_prefix('/')
         .filter(|path| is_windows_absolute(path))
-        .unwrap_or(decoded.as_str());
+        .unwrap_or(decoded.as_ref());
 
     #[cfg(not(windows))]
-    let normalized = decoded.as_str();
+    let normalized = decoded.as_ref();
 
     Some(PathBuf::from(normalized))
-}
-
-fn percent_decode(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut index = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let upper = bytes[index + 1] as char;
-            let lower = bytes[index + 2] as char;
-            if let (Some(left), Some(right)) = (upper.to_digit(16), lower.to_digit(16)) {
-                result.push((left * 16 + right) as u8 as char);
-                index += 3;
-                continue;
-            }
-        }
-
-        result.push(bytes[index] as char);
-        index += 1;
-    }
-
-    result
 }
 
 fn has_non_file_scheme(value: &str) -> bool {
@@ -246,6 +288,57 @@ mod tests {
     }
 
     #[test]
+    fn rewrites_local_images_in_html_blocks() {
+        let markdown =
+            "<p align=\"center\">\n  <img src=\"docs/logo.png\" alt=\"Logo\" width=\"160\">\n</p>";
+        let html = render(markdown, Some(Path::new("/tmp/project")));
+        let expected = format!(
+            r#"<img src="/__md_tool/file/{}" alt="Logo" width="160">"#,
+            hex_encode(b"/tmp/project/docs/logo.png")
+        );
+        assert!(html.contains(&expected), "{html}");
+    }
+
+    #[test]
+    fn preserves_the_delimiter_after_an_unquoted_local_src() {
+        let html = render(
+            "<img src=docs/logo.png width=160> <img src=docs/logo.png>",
+            Some(Path::new("/tmp/project")),
+        );
+        let path = hex_encode(b"/tmp/project/docs/logo.png");
+        let expected = format!(
+            r#"<img src="/__md_tool/file/{path}" width=160> <img src="/__md_tool/file/{path}">"#
+        );
+        assert!(html.contains(&expected), "{html}");
+    }
+
+    #[test]
+    fn rewrites_inline_html_image_urls_with_escaped_paths() {
+        let markdown = "Logo <IMG SRC='docs/%E5%9B%BE%20A&amp;B.png?size=2&amp;v=1#logo'>";
+        let html = render(markdown, Some(Path::new("/tmp/project")));
+        let expected = format!(
+            r#"/__md_tool/file/{}?size=2&amp;v=1#logo"#,
+            hex_encode("/tmp/project/docs/图 A&B.png".as_bytes())
+        );
+        assert!(html.contains(&expected), "{html}");
+    }
+
+    #[test]
+    fn keeps_remote_html_images_and_rewrites_markdown_images_in_the_same_document() {
+        let markdown = "<img src=https://example.com/test.png>\n\n![alt](docs/logo.png)";
+        let html = render(markdown, Some(Path::new("/tmp/project")));
+        let expected = format!(
+            r#"src="/__md_tool/file/{}""#,
+            hex_encode(b"/tmp/project/docs/logo.png")
+        );
+        assert!(
+            html.contains("<img src=https://example.com/test.png>"),
+            "{html}"
+        );
+        assert!(html.contains(&expected), "{html}");
+    }
+
+    #[test]
     fn keeps_remote_image_paths_unchanged() {
         let html = render(
             "![alt](https://example.com/test.png)",
@@ -259,7 +352,10 @@ mod tests {
 
     #[test]
     fn adds_heading_ids_matching_toc_slugs() {
-        let html = render("## 1. FPLIER: Federated Pathway-Level Information Extractor", None);
+        let html = render(
+            "## 1. FPLIER: Federated Pathway-Level Information Extractor",
+            None,
+        );
         assert!(
             html.contains(r#"<h2 id="1-fplier-federated-pathway-level-information-extractor">"#),
             "{html}"
